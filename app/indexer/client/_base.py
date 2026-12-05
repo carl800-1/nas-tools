@@ -69,6 +69,71 @@ def _norm_year(value):
     return text
 
 
+def _retry_sey_without_subtitle(filter_obj, media_info, torrent_name, filter_args):
+    """
+    副标题篇章号覆盖标题季集时的兜底重判
+
+    字幕组常在副标题里写「S05E177-E228」表示篇章，而标题写的是 TMDB 口径的
+    「S01E195」。MetaInfo 解析时副标题优先，于是 S01E195 被整个盖成
+    S05 + 52 集，随后被 is_torrent_match_sey 判「季集年不符」砍掉——
+    现场就是站点明明有缺失集，搜索却返回 0 条有效资源。
+
+    这里只用**不带副标题的原始标题**重解析一次季集，且只有修正后能通过
+    原有校验才保留；否则立刻恢复原值，不放宽任何正常过滤。
+
+    :return: True 表示已修正并保留；False 表示未改动 media_info
+    """
+    if not media_info or not torrent_name:
+        return False
+    try:
+        raw = MetaInfo(title=torrent_name)
+    except Exception:
+        return False
+    raw_seasons = raw.get_season_list()
+    raw_episodes = raw.get_episode_list()
+    if not raw_seasons or not raw_episodes:
+        return False
+    if raw_seasons == media_info.get_season_list() and raw_episodes == media_info.get_episode_list():
+        return False
+    current = (media_info.begin_season, media_info.end_season,
+               media_info.begin_episode, media_info.end_episode)
+    media_info.set_season(raw_seasons)
+    media_info.set_episode(raw_episodes)
+    if filter_obj.is_torrent_match_sey(media_info,
+                                       filter_args.get("season"),
+                                       filter_args.get("episode"),
+                                       filter_args.get("year")):
+        return True
+    (media_info.begin_season, media_info.end_season,
+     media_info.begin_episode, media_info.end_episode) = current
+    return False
+
+
+def _recheck_match_media(media_obj, meta_info, match_media, torrent_name, description):
+    """
+    缓存 ID 不符 / 重新识别失败时，用订阅标题复核种子原文
+
+    与 RSS 层 v7.0.1 的复核同源：英文标题变体（撇号、空格、所有格）在 TMDB
+    搜不到条目时，不能因此把种子丢掉。只要订阅的中/英文标题（繁简归一化后）
+    出现在种子标题或副标题里，就按订阅的 TMDB 信息放行，季集仍取种子自身解析值。
+
+    ⚠ 只用于**已有 match_media 上下文**的搜索路径，不给无目标的泛搜索放行。
+    :return: 可放行的 media_info；复核不通过返回 None
+    """
+    if not match_media or not meta_info:
+        return None
+    text = StringUtils.to_simplified("%s %s" % (torrent_name or "", description or "")).lower()
+    for value in (getattr(match_media, "org_string", None),
+                  getattr(match_media, "original_title", None),
+                  getattr(match_media, "title", None)):
+        if not value:
+            continue
+        name = StringUtils.to_simplified(str(value).strip()).lower()
+        if len(name) >= 2 and name in text:
+            return media_obj.merge_media_info(meta_info, match_media)
+    return None
+
+
 def _bump_match_fail(detail: dict, key: str):
     """
     给「不匹配」的某个子项计数
@@ -495,10 +560,16 @@ class _IIndexClient(metaclass=ABCMeta):
                             )
                             continue
                 # 检查标题是否匹配季、集、年
-                if not self.filter.is_torrent_match_sey(media_info,
-                                                        filter_args.get("season"),
-                                                        filter_args.get("episode"),
-                                                        filter_args.get("year")):
+                sey_ok = self.filter.is_torrent_match_sey(media_info,
+                                                          filter_args.get("season"),
+                                                          filter_args.get("episode"),
+                                                          filter_args.get("year"))
+                if not sey_ok and _retry_sey_without_subtitle(self.filter, media_info,
+                                                               torrent_name, filter_args):
+                    sey_ok = True
+                    log.info(f"【{self.client_name}】{torrent_name} 副标题篇章号与标题季集冲突，"
+                             f"已按原始标题修正为 {media_info.get_season_episode_string()}")
+                if not sey_ok:
                     log.info(
                         f"【{self.client_name}】{torrent_name} 识别为 {media_info.type.value}/"
                         f"{media_info.get_title_string()}/{media_info.get_season_episode_string()} 不匹配季/集/年份")
@@ -776,10 +847,16 @@ class _IIndexClient(metaclass=ABCMeta):
                             )
                             continue
                 # 检查标题是否匹配季、集、年
-                if not self.filter.is_torrent_match_sey(media_info,
-                                                        filter_args.get("season"),
-                                                        filter_args.get("episode"),
-                                                        filter_args.get("year")):
+                sey_ok = self.filter.is_torrent_match_sey(media_info,
+                                                          filter_args.get("season"),
+                                                          filter_args.get("episode"),
+                                                          filter_args.get("year"))
+                if not sey_ok and _retry_sey_without_subtitle(self.filter, media_info,
+                                                               torrent_name, filter_args):
+                    sey_ok = True
+                    log.info(f"【{self.client_name}】{torrent_name} 副标题篇章号与标题季集冲突，"
+                             f"已按原始标题修正为 {media_info.get_season_episode_string()}")
+                if not sey_ok:
                     log.info(
                         f"【{self.client_name}】{torrent_name} 识别为 {media_info.type.value}/"
                         f"{media_info.get_title_string()}/{media_info.get_season_episode_string()} 不匹配季/集/年份")
@@ -982,7 +1059,18 @@ class _IIndexClient(metaclass=ABCMeta):
                         else:
                             # 重新识别
                             media_info = self.media.get_media_info(title=torrent_name, subtitle=description, chinese=False)
-                            if not media_info:
+                            # 英文标题变体在 TMDB 搜不到 / 识别成别的 ID 时，
+                            # 先用订阅标题复核种子原文，命中则按订阅 TMDB 信息放行
+                            rechecked = None
+                            if not media_info or not media_info.tmdb_info \
+                                    or str(media_info.tmdb_id) != str(match_media.tmdb_id):
+                                rechecked = _recheck_match_media(self.media, meta_info, match_media,
+                                                                 torrent_name, description)
+                            if rechecked is not None:
+                                media_info = rechecked
+                                log.info(f"【{self.client_name}】{torrent_name} 重新识别未命中，"
+                                         f"标题复核与订阅一致，按订阅 TMDB {match_media.tmdb_id} 放行")
+                            elif not media_info:
                                 log.warn(f"【{self.client_name}】{torrent_name} 识别媒体信息出错！")
                                 index_error += 1
                                 continue
@@ -993,7 +1081,7 @@ class _IIndexClient(metaclass=ABCMeta):
                                 _bump_match_fail(match_fail_detail, "tmdb")
                                 continue
                             # TMDBID是否匹配
-                            if str(media_info.tmdb_id) != str(match_media.tmdb_id):
+                            elif str(media_info.tmdb_id) != str(match_media.tmdb_id):
                                 log.info(
                                     f"【{self.client_name}】{torrent_name} 识别为 "
                                     f"{media_info.type.value}/{media_info.get_title_string()}/{media_info.tmdb_id} "
@@ -1001,8 +1089,9 @@ class _IIndexClient(metaclass=ABCMeta):
                                 index_match_fail += 1
                                 _bump_match_fail(match_fail_detail, "id")
                                 continue
-                            # 合并媒体数据
-                            media_info = self.media.merge_media_info(media_info, match_media)
+                            else:
+                                # 合并媒体数据
+                                media_info = self.media.merge_media_info(media_info, match_media)
                     # 过滤类型
                     if filter_args.get("type"):
                         if (filter_args.get("type") == MediaType.TV and media_info.type == MediaType.MOVIE) \
@@ -1033,10 +1122,16 @@ class _IIndexClient(metaclass=ABCMeta):
                             )
                             continue
                 # 检查标题是否匹配季、集、年
-                if not self.filter.is_torrent_match_sey(media_info,
-                                                        filter_args.get("season"),
-                                                        filter_args.get("episode"),
-                                                        filter_args.get("year")):
+                sey_ok = self.filter.is_torrent_match_sey(media_info,
+                                                          filter_args.get("season"),
+                                                          filter_args.get("episode"),
+                                                          filter_args.get("year"))
+                if not sey_ok and _retry_sey_without_subtitle(self.filter, media_info,
+                                                               torrent_name, filter_args):
+                    sey_ok = True
+                    log.info(f"【{self.client_name}】{torrent_name} 副标题篇章号与标题季集冲突，"
+                             f"已按原始标题修正为 {media_info.get_season_episode_string()}")
+                if not sey_ok:
                     log.info(
                         f"【{self.client_name}】{torrent_name} 识别为 {media_info.type.value}/"
                         f"{media_info.get_title_string()}/{media_info.get_season_episode_string()} 不匹配季/集/年份")

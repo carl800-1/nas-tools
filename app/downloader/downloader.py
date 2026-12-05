@@ -1526,6 +1526,7 @@ class Downloader:
                                                                need=need_season,
                                                                current=item_season)
         # 电视剧季内的集匹配
+        skipped_not_needed = 0
         if need_tvs:
             need_tv_list = list(need_tvs)
             for need_tmdbid in need_tv_list:
@@ -1567,16 +1568,26 @@ class Downloader:
                                 norm_season, norm_eps = item_season[0], item_episodes
                             if norm_season != need_season:
                                 continue
-                            # 为需要集的子集则下载
-                            if set(norm_eps).issubset(set(need_episodes)):
-                                _, download_id = __download(item)
-                                if download_id:
-                                    # 更新仍需集数（用归一化后的真实集号）
-                                    need_episodes = __update_episodes(tmdbid=need_tmdbid,
-                                                                      need=need_episodes,
-                                                                      seq=index,
-                                                                      current=norm_eps)
+                            # 为需要集的子集才下载；不在缺失集的候选明确跳过，
+                            # 避免「选中已下载集 -> 同名候选全败 -> 未下载到资源」这种
+                            # 看起来像下载失败、实际是搜索结果不含缺失集的误导日志。
+                            if not set(norm_eps).issubset(set(need_episodes)):
+                                skipped_not_needed += 1
+                                if skipped_not_needed <= 3:
+                                    log.info("【Downloader】%s 归一化后为 %s，不在缺失集 %s，跳过"
+                                             % (item.org_string, norm_eps, need_episodes))
+                                continue
+                            _, download_id = __download(item)
+                            if download_id:
+                                # 更新仍需集数（用归一化后的真实集号）
+                                need_episodes = __update_episodes(tmdbid=need_tmdbid,
+                                                                  need=need_episodes,
+                                                                  seq=index,
+                                                                  current=norm_eps)
                     index += 1
+        if skipped_not_needed:
+            log.info("【Downloader】季内集匹配共跳过 %s 条不在缺失集的候选（明细只记录前 3 条）"
+                     % skipped_not_needed)
 
         # 仍然缺失的剧集，从整季中选择需要的集数文件下载，仅支持QB和TR
         if need_tvs:
