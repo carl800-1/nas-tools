@@ -258,6 +258,10 @@ class Rss:
                                     rss_no_exists = Torrent.get_intersection_episodes(target=rss_no_exists,
                                                                                       source=library_no_exists,
                                                                                       title=media_info.tmdb_id)
+                                    # 年番新集会不断放出，订阅登记表里的缺失集可能滞后；
+                                    # 媒体库实时算出的缺失集才包含这些新集，补进来避免永远下不到。
+                                    rss_no_exists = self.__merge_fresh_episodes(
+                                        rss_no_exists, library_no_exists, media_info.tmdb_id)
                                     if rss_no_exists.get(media_info.tmdb_id):
                                         log.info("【Rss】%s 订阅缺失季集：%s" % (
                                             media_info.get_title_string(),
@@ -321,6 +325,68 @@ class Rss:
             self.download_rss_torrent(rss_download_torrents=rss_download_torrents,
                                       rss_no_exists=rss_no_exists)
 
+    @staticmethod
+    def __merge_fresh_episodes(no_exists, library_no_exists, tmdbid):
+        """
+        订阅登记表里的缺失集对年番会滞后（只记到当时放出的集），
+        媒体库实时算出的缺失集才包含新集。用后者补齐前者，避免新集永远下不到。
+        仅补总集数范围内的集，不改动媒体库已有的集。
+        """
+        fresh = (library_no_exists or {}).get(tmdbid) or []
+        for target_info in (no_exists or {}).get(tmdbid, []):
+            source_info = next((s for s in fresh
+                                if s.get("season") == target_info.get("season")), None)
+            if not source_info or not source_info.get("episodes"):
+                continue
+            total = int(target_info.get("total_episodes") or 0)
+            registered = set(target_info.get("episodes") or [])
+            extra = {int(e) for e in source_info["episodes"]
+                     if (not total or 1 <= int(e) <= total) and int(e) not in registered}
+            if extra:
+                target_info["episodes"] = sorted(registered | extra)
+        return no_exists
+
+    @staticmethod
+    def __same_media_by_title(media_info, rss_info):
+        """
+        缓存里的 TMDBID 可能指向完全无关的片子，用原始种子标题复核订阅。
+        不能用 media_info.title —— RSS 入口会把它覆盖成缓存里的标题，
+        只有 org_string 始终是最初从种子标题解析出的原文。
+        """
+        name = rss_info.get('name')
+        if not name or not media_info.org_string:
+            return False
+        try:
+            original = MetaInfo(title=media_info.org_string)
+        except Exception:
+            return False
+        title = original.get_name()
+        if not title:
+            return False
+        a, b = str(title).strip().lower(), str(name).strip().lower()
+        if a != b and not (len(a) >= 2 and len(b) >= 2 and (a in b or b in a)):
+            # 年番/动画种子常见「英文主名 + [中文副题]」，解析器取英文主名，
+            # 订阅中文名只出现在原始标题里 → 需在原文再查一次，否则复核会误拒。
+            if len(b) < 2 or b not in str(media_info.org_string).lower():
+                return False
+        year = rss_info.get('year')
+        if year and original.year and str(year) != str(original.year):
+            return False
+        return True
+
+    def __correct_rss_tmdbid(self, media_info, tmdbid, mtype):
+        """
+        标题复核通过后，把缓存里的错号纠正为订阅 TMDBID，并刷新 TMDB 信息。
+        必须在比对阶段就纠正：后面缺失集字典的 key、本地媒体库检查都用它。
+        """
+        log.warn(f"【Rss】{media_info.org_string} 识别ID {media_info.tmdb_id} 与订阅 {tmdbid} 不符，"
+                 f"标题复核一致，按订阅ID继续")
+        info = self.media.get_tmdb_info(mtype=mtype, tmdbid=tmdbid)
+        if not info:
+            return False
+        media_info.set_tmdb_info(info)
+        return str(media_info.tmdb_id) == str(tmdbid)
+
     def check_torrent_rss(self,
                           media_info,
                           rss_movies,
@@ -374,7 +440,10 @@ class Rss:
                     # 有tmdbid时使用tmdbid匹配
                     if tmdbid and not tmdbid.startswith("DB:"):
                         if str(media_info.tmdb_id) != str(tmdbid):
-                            continue
+                            if not self.__same_media_by_title(media_info, rss_info):
+                                continue
+                            if not self.__correct_rss_tmdbid(media_info, tmdbid, MediaType.MOVIE):
+                                continue
                     else:
                         # 豆瓣年份与tmdb取向不同
                         if year and str(media_info.year) not in [str(year),
@@ -415,7 +484,10 @@ class Rss:
                 if not fuzzy_match:
                     if tmdbid and not tmdbid.startswith("DB:"):
                         if str(media_info.tmdb_id) != str(tmdbid):
-                            continue
+                            if not self.__same_media_by_title(media_info, rss_info):
+                                continue
+                            if not self.__correct_rss_tmdbid(media_info, tmdbid, MediaType.TV):
+                                continue
                     else:
                         # 匹配年份，年份可以为空
                         if year and str(year) != str(media_info.year):

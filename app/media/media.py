@@ -14,6 +14,8 @@ from app.helper.openai_helper import OpenAiHelper
 from app.media.meta.metainfo import MetaInfo
 from app.media.tmdbv3api import TMDb, Search, Movie, TV, Person, Find, TMDbException, Discover, Trending, Episode, Genre
 from app.utils import PathUtils, EpisodeFormat, RequestUtils, NumberUtils, StringUtils, cacheman
+from app.utils.cache_manager import TmdbSeasonTableCache
+from app.utils.episode_normalizer import normalize_episodes
 from app.utils.types import MediaType, MatchMode
 from config import Config, KEYWORD_BLACKLIST, KEYWORD_SEARCH_WEIGHT_3, KEYWORD_SEARCH_WEIGHT_2, KEYWORD_SEARCH_WEIGHT_1, \
     KEYWORD_STR_SIMILARITY_THRESHOLD, KEYWORD_DIFF_SCORE_THRESHOLD
@@ -1660,6 +1662,56 @@ class Media:
         except Exception as e:
             print(str(e))
             return {}
+
+    def get_tmdb_season_table(self, tmdbid):
+        """
+        取 TMDB 真实季分集表，供集号归一化逐集反查。
+        :param tmdbid: TMDB ID
+        :return: {季号: {"episodes": [分集号], "count": 集数}}；缺季数据返回 None
+        """
+        if not tmdbid:
+            return None
+        cache_key = str(tmdbid)
+        cached = TmdbSeasonTableCache.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            seasons = self.get_tmdb_tv_seasons_byid(tmdbid) or []
+            table = {}
+            for season in seasons:
+                season_number = season.get("season_number")
+                if season_number is None or int(season_number) <= 0:
+                    continue
+                detail = self.get_tmdb_tv_season_detail(tmdbid, int(season_number))
+                episodes = []
+                for episode in (detail.get("episodes") or []):
+                    ep_number = episode.get("episode_number")
+                    if ep_number is not None:
+                        episodes.append(int(ep_number))
+                # 任一季拿不到分集就别做绝对集号反查：区间会算错，宁可保守跳过
+                if not episodes:
+                    return None
+                table[int(season_number)] = {
+                    "episodes": episodes,
+                    "count": int(season.get("episode_count") or len(episodes))
+                }
+            if not table:
+                return None
+            TmdbSeasonTableCache.set(cache_key, table)
+            return table
+        except Exception as e:
+            log.warn(f"【Meta】获取 TMDB 季分集表失败：{tmdbid} {e}")
+            return None
+
+    def normalize_tv_episodes(self, tmdbid, season, episodes):
+        """
+        按 TMDB 真实分集表归一化种子季集。
+        字幕组用绝对集号或篇章号时，把集号映射回 TMDB 口径；判定不了返回 None。
+        """
+        table = self.get_tmdb_season_table(tmdbid)
+        if not table:
+            return None
+        return normalize_episodes(season, episodes, table)
 
     def get_tmdb_tv_seasons_byid(self, tmdbid):
         """

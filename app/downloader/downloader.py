@@ -1550,20 +1550,32 @@ class Downloader:
                                 continue
                             # 只处理单季含集的种子
                             item_season = item.get_season_list()
-                            if len(item_season) != 1 or item_season[0] != need_season:
+                            if len(item_season) != 1:
                                 continue
                             item_episodes = item.get_episode_list()
                             if not item_episodes:
                                 continue
+                            # 字幕组常用篇章号或全剧累计集号（如动画 S05E177，
+                            # TMDB 却只有 S01），按 TMDB 真实分集表归一化后再判门槛。
+                            normalized = self.media.normalize_tv_episodes(need_tmdbid,
+                                                                          item_season[0],
+                                                                          item_episodes)
+                            if normalized:
+                                norm_season, norm_eps, _ = normalized
+                            else:
+                                # 拿不到 TMDB 分集表时保留原判据，不让识别抖动挡住正常下载
+                                norm_season, norm_eps = item_season[0], item_episodes
+                            if norm_season != need_season:
+                                continue
                             # 为需要集的子集则下载
-                            if set(item_episodes).issubset(set(need_episodes)):
+                            if set(norm_eps).issubset(set(need_episodes)):
                                 _, download_id = __download(item)
                                 if download_id:
-                                    # 更新仍需集数
+                                    # 更新仍需集数（用归一化后的真实集号）
                                     need_episodes = __update_episodes(tmdbid=need_tmdbid,
                                                                       need=need_episodes,
                                                                       seq=index,
-                                                                      current=item_episodes)
+                                                                      current=norm_eps)
                     index += 1
 
         # 仍然缺失的剧集，从整季中选择需要的集数文件下载，仅支持QB和TR
