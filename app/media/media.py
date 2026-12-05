@@ -882,86 +882,97 @@ class Media:
         if mtype:
             meta_info.type = mtype
         media_key = self.__make_cache_key(meta_info)
-        if not cache or not self.meta.get_meta_data_by_key(media_key):
-            # 缓存没有或者强制不使用缓存
-            if meta_info.type != MediaType.TV and not meta_info.year:
-                file_media_info = self.__search_multi_tmdb(file_media_name=meta_info.get_name())
-            else:
-                if meta_info.type == MediaType.TV:
-                    # 确定是电视
-                    file_media_info = self.__search_tmdb(file_media_name=meta_info.get_name(),
-                                                         first_media_year=meta_info.year,
-                                                         search_type=meta_info.type,
-                                                         media_year=meta_info.year,
-                                                         season_number=meta_info.begin_season
-                                                         )
-                    if not file_media_info and meta_info.year and self._rmt_match_mode == MatchMode.NORMAL and not strict:
-                        # 非严格模式下去掉年份再查一次
-                        file_media_info = self.__search_tmdb(file_media_name=meta_info.get_name(),
-                                                             search_type=meta_info.type
-                                                             )
-                else:
-                    # 有年份先按电影查
-                    file_media_info = self.__search_tmdb(file_media_name=meta_info.get_name(),
-                                                         first_media_year=meta_info.year,
-                                                         search_type=MediaType.MOVIE
-                                                         )
-                    # 没有再按电视剧查
-                    if not file_media_info:
-                        file_media_info = self.__search_tmdb(file_media_name=meta_info.get_name(),
-                                                             first_media_year=meta_info.year,
-                                                             search_type=MediaType.TV
-                                                             )
-                    if not file_media_info and self._rmt_match_mode == MatchMode.NORMAL and not strict:
-                        # 非严格模式下去掉年份和类型再查一次
-                        file_media_info = self.__search_multi_tmdb(file_media_name=meta_info.get_name())
-            if not file_media_info and self._search_tmdbweb:
-                # 从网站查询
-                file_media_info = self.__search_tmdb_web(file_media_name=meta_info.get_name(),
-                                                         mtype=meta_info.type)
-            if not file_media_info and self._chatgpt_enable:
-                # 通过ChatGPT查询
-                mtype, seaons, episodes, file_media_info = self.__search_chatgpt(file_name=title,
-                                                                                 mtype=meta_info.type)
-                # 修正类型和集数
-                meta_info.type = mtype
-                if not meta_info.get_season_string():
-                    meta_info.set_season(seaons)
-                if not meta_info.get_episode_string():
-                    meta_info.set_episode(episodes)
-            if not file_media_info and self._search_keyword:
-                # 关键字猜测
-                cache_name = cacheman["tmdb_supply"].get(meta_info.get_name())
-                is_movie = False
-                if not cache_name:
-                    cache_name, is_movie = self.__search_engine(meta_info.get_name())
-                    cacheman["tmdb_supply"].set(meta_info.get_name(), cache_name)
-                if cache_name:
-                    log.info("【Meta】开始辅助查询：%s ..." % cache_name)
-                    if is_movie:
-                        file_media_info = self.__search_tmdb(file_media_name=cache_name, search_type=MediaType.MOVIE)
-                    else:
-                        file_media_info = self.__search_multi_tmdb(file_media_name=cache_name)
-            # 补充全量信息
-            if file_media_info and not file_media_info.get("genres"):
-                file_media_info = self.get_tmdb_info(mtype=file_media_info.get("media_type"),
-                                                     tmdbid=file_media_info.get("id"),
-                                                     chinese=chinese,
-                                                     append_to_response=append_to_response)
-            # 保存到缓存
-            if file_media_info is not None:
-                self.__insert_media_cache(media_key=media_key,
-                                          file_media_info=file_media_info)
+        cache_info = self.meta.get_meta_data_by_key(media_key) if cache else None
+        file_media_info = None
+        if cache_info and not cache_info.get("id"):
+            # 缓存为未识别（id=0）：之前搜过确实没有，不再重复搜索
+            pass
         else:
-            # 使用缓存信息
-            cache_info = self.meta.get_meta_data_by_key(media_key)
-            if cache_info.get("id"):
+            if cache_info and cache_info.get("id"):
+                # 使用缓存信息：拿缓存里的 ID 补全 TMDB 信息
                 file_media_info = self.get_tmdb_info(mtype=cache_info.get("type"),
                                                      tmdbid=cache_info.get("id"),
                                                      chinese=chinese,
                                                      append_to_response=append_to_response)
-            else:
-                file_media_info = None
+                if not file_media_info:
+                    # 缓存里的 ID 已失效（TMDB 删条目/合并后旧号 404）：若直接失败，
+                    # 该条目会永远毒化识别 —— 目录同步每轮都倒在同一处却查不出原因
+                    #（凡人修仙传缓存错号 285479 导致 E131/E195 全部卡识别即此例）。
+                    # 清掉脏条目并降级走一遍完整搜索，把新结果回写缓存，让识别自愈。
+                    log.warn("【Meta】缓存 ID %s 查询 TMDB 失败，清除缓存重新识别：%s"
+                             % (cache_info.get("id"), meta_info.get_name()))
+                    self.meta.delete_meta_data(media_key)
+                    file_media_info = None
+            if not file_media_info:
+                # 无缓存（或刚清掉了失效缓存）→ 完整搜索
+                if meta_info.type != MediaType.TV and not meta_info.year:
+                    file_media_info = self.__search_multi_tmdb(file_media_name=meta_info.get_name())
+                else:
+                    if meta_info.type == MediaType.TV:
+                        # 确定是电视
+                        file_media_info = self.__search_tmdb(file_media_name=meta_info.get_name(),
+                                                             first_media_year=meta_info.year,
+                                                             search_type=meta_info.type,
+                                                             media_year=meta_info.year,
+                                                             season_number=meta_info.begin_season
+                                                             )
+                        if not file_media_info and meta_info.year and self._rmt_match_mode == MatchMode.NORMAL and not strict:
+                            # 非严格模式下去掉年份再查一次
+                            file_media_info = self.__search_tmdb(file_media_name=meta_info.get_name(),
+                                                                 search_type=meta_info.type
+                                                                 )
+                    else:
+                        # 有年份先按电影查
+                        file_media_info = self.__search_tmdb(file_media_name=meta_info.get_name(),
+                                                             first_media_year=meta_info.year,
+                                                             search_type=MediaType.MOVIE
+                                                             )
+                        # 没有再按电视剧查
+                        if not file_media_info:
+                            file_media_info = self.__search_tmdb(file_media_name=meta_info.get_name(),
+                                                                 first_media_year=meta_info.year,
+                                                                 search_type=MediaType.TV
+                                                                 )
+                        if not file_media_info and self._rmt_match_mode == MatchMode.NORMAL and not strict:
+                            # 非严格模式下去掉年份和类型再查一次
+                            file_media_info = self.__search_multi_tmdb(file_media_name=meta_info.get_name())
+                if not file_media_info and self._search_tmdbweb:
+                    # 从网站查询
+                    file_media_info = self.__search_tmdb_web(file_media_name=meta_info.get_name(),
+                                                             mtype=meta_info.type)
+                if not file_media_info and self._chatgpt_enable:
+                    # 通过ChatGPT查询
+                    mtype, seaons, episodes, file_media_info = self.__search_chatgpt(file_name=title,
+                                                                                     mtype=meta_info.type)
+                    # 修正类型和集数
+                    meta_info.type = mtype
+                    if not meta_info.get_season_string():
+                        meta_info.set_season(seaons)
+                    if not meta_info.get_episode_string():
+                        meta_info.set_episode(episodes)
+                if not file_media_info and self._search_keyword:
+                    # 关键字猜测
+                    cache_name = cacheman["tmdb_supply"].get(meta_info.get_name())
+                    is_movie = False
+                    if not cache_name:
+                        cache_name, is_movie = self.__search_engine(meta_info.get_name())
+                        cacheman["tmdb_supply"].set(meta_info.get_name(), cache_name)
+                    if cache_name:
+                        log.info("【Meta】开始辅助查询：%s ..." % cache_name)
+                        if is_movie:
+                            file_media_info = self.__search_tmdb(file_media_name=cache_name, search_type=MediaType.MOVIE)
+                        else:
+                            file_media_info = self.__search_multi_tmdb(file_media_name=cache_name)
+                # 补充全量信息
+                if file_media_info and not file_media_info.get("genres"):
+                    file_media_info = self.get_tmdb_info(mtype=file_media_info.get("media_type"),
+                                                         tmdbid=file_media_info.get("id"),
+                                                         chinese=chinese,
+                                                         append_to_response=append_to_response)
+                # 保存到缓存
+                if file_media_info is not None:
+                    self.__insert_media_cache(media_key=media_key,
+                                              file_media_info=file_media_info)
         # 赋值TMDB信息并返回
         meta_info.set_tmdb_info(file_media_info)
         return meta_info
@@ -1093,62 +1104,71 @@ class Media:
                         continue
                     # 区配缓存及TMDB
                     media_key = self.__make_cache_key(meta_info)
-                    if not self.meta.get_meta_data_by_key(media_key):
-                        # 没有缓存数据
-                        file_media_info = self.__search_tmdb(file_media_name=meta_info.get_name(),
-                                                             first_media_year=meta_info.year,
-                                                             search_type=meta_info.type,
-                                                             media_year=meta_info.year,
-                                                             season_number=meta_info.begin_season)
-                        if not file_media_info:
-                            if self._rmt_match_mode == MatchMode.NORMAL:
-                                # 去掉年份再查一次，有可能是年份错误
-                                file_media_info = self.__search_tmdb(file_media_name=meta_info.get_name(),
-                                                                     search_type=meta_info.type)
-                        if not file_media_info and self._chatgpt_enable:
-                            # 从ChatGPT查询
-                            mtype, seaons, episodes, file_media_info = self.__search_chatgpt(file_name=file_path,
-                                                                                             mtype=meta_info.type)
-                            # 修正类型和集数
-                            meta_info.type = mtype
-                            if not meta_info.get_season_string():
-                                meta_info.set_season(seaons)
-                            if not meta_info.get_episode_string():
-                                meta_info.set_episode(episodes)
-                        if not file_media_info and self._search_keyword:
-                            cache_name = cacheman["tmdb_supply"].get(meta_info.get_name())
-                            is_movie = False
-                            if not cache_name:
-                                cache_name, is_movie = self.__search_engine(meta_info.get_name())
-                                cacheman["tmdb_supply"].set(meta_info.get_name(), cache_name)
-                            if cache_name:
-                                log.info("【Meta】开始辅助查询：%s ..." % cache_name)
-                                if is_movie:
-                                    file_media_info = self.__search_tmdb(file_media_name=cache_name,
-                                                                         search_type=MediaType.MOVIE)
-                                else:
-                                    file_media_info = self.__search_multi_tmdb(file_media_name=cache_name)
-                        # 补全TMDB信息
-                        if file_media_info and not file_media_info.get("genres"):
-                            file_media_info = self.get_tmdb_info(mtype=file_media_info.get("media_type"),
-                                                                 tmdbid=file_media_info.get("id"),
-                                                                 chinese=chinese,
-                                                                 append_to_response=append_to_response)
-                        # 保存到缓存
-                        if file_media_info is not None:
-                            self.__insert_media_cache(media_key=media_key,
-                                                      file_media_info=file_media_info)
+                    cache_info = self.meta.get_meta_data_by_key(media_key)
+                    file_media_info = None
+                    if cache_info and not cache_info.get("id"):
+                        # 缓存为未识别（id=0）：之前搜过确实没有，不再重复搜索
+                        pass
                     else:
-                        # 使用缓存信息
-                        cache_info = self.meta.get_meta_data_by_key(media_key)
-                        if cache_info.get("id"):
+                        if cache_info and cache_info.get("id"):
+                            # 使用缓存信息：拿缓存里的 ID 补全 TMDB 信息
                             file_media_info = self.get_tmdb_info(mtype=cache_info.get("type"),
                                                                  tmdbid=cache_info.get("id"),
                                                                  chinese=chinese,
                                                                  append_to_response=append_to_response)
-                        else:
-                            # 缓存为未识别
-                            file_media_info = None
+                            if not file_media_info:
+                                # 缓存里的 ID 已失效（TMDB 删条目/合并后旧号 404）：
+                                # 与 get_media_info 同样的自愈 —— 清掉脏条目重新搜索，
+                                # 否则该文件族每轮目录同步都倒在同一处
+                                log.warn("【Meta】缓存 ID %s 查询 TMDB 失败，清除缓存重新识别：%s"
+                                         % (cache_info.get("id"), meta_info.get_name()))
+                                self.meta.delete_meta_data(media_key)
+                                file_media_info = None
+                        if not file_media_info:
+                            # 无缓存（或刚清掉了失效缓存）
+                            file_media_info = self.__search_tmdb(file_media_name=meta_info.get_name(),
+                                                                 first_media_year=meta_info.year,
+                                                                 search_type=meta_info.type,
+                                                                 media_year=meta_info.year,
+                                                                 season_number=meta_info.begin_season)
+                            if not file_media_info:
+                                if self._rmt_match_mode == MatchMode.NORMAL:
+                                    # 去掉年份再查一次，有可能是年份错误
+                                    file_media_info = self.__search_tmdb(file_media_name=meta_info.get_name(),
+                                                                         search_type=meta_info.type)
+                            if not file_media_info and self._chatgpt_enable:
+                                # 从ChatGPT查询
+                                mtype, seaons, episodes, file_media_info = self.__search_chatgpt(file_name=file_path,
+                                                                                                 mtype=meta_info.type)
+                                # 修正类型和集数
+                                meta_info.type = mtype
+                                if not meta_info.get_season_string():
+                                    meta_info.set_season(seaons)
+                                if not meta_info.get_episode_string():
+                                    meta_info.set_episode(episodes)
+                            if not file_media_info and self._search_keyword:
+                                cache_name = cacheman["tmdb_supply"].get(meta_info.get_name())
+                                is_movie = False
+                                if not cache_name:
+                                    cache_name, is_movie = self.__search_engine(meta_info.get_name())
+                                    cacheman["tmdb_supply"].set(meta_info.get_name(), cache_name)
+                                if cache_name:
+                                    log.info("【Meta】开始辅助查询：%s ..." % cache_name)
+                                    if is_movie:
+                                        file_media_info = self.__search_tmdb(file_media_name=cache_name,
+                                                                             search_type=MediaType.MOVIE)
+                                    else:
+                                        file_media_info = self.__search_multi_tmdb(file_media_name=cache_name)
+                            # 补全TMDB信息
+                            if file_media_info and not file_media_info.get("genres"):
+                                file_media_info = self.get_tmdb_info(mtype=file_media_info.get("media_type"),
+                                                                     tmdbid=file_media_info.get("id"),
+                                                                     chinese=chinese,
+                                                                     append_to_response=append_to_response)
+                            # 保存到缓存
+                            if file_media_info is not None:
+                                self.__insert_media_cache(media_key=media_key,
+                                                          file_media_info=file_media_info)
                     # 赋值TMDB信息
                     meta_info.set_tmdb_info(file_media_info)
                 # 自带TMDB信息
@@ -1409,7 +1429,9 @@ class Media:
                 log.info(f"【Meta】{tmdbid} 查询结果：{tmdbinfo.get('title')}")
             return tmdbinfo or {}
         except Exception as e:
-            print(str(e))
+            # 异常必须写进日志：print 只到控制台，容器日志里看不到，
+            # 「TMDB 条目 404」「API Key 失效」「网络拒绝」在现场无法区分
+            log.error("【Meta】查询TMDB电影 %s 失败：%s" % (tmdbid, str(e)))
             return None
 
     def __get_tmdb_tv_detail(self, tmdbid, append_to_response=None):
@@ -1586,7 +1608,9 @@ class Media:
                 log.info(f"【Meta】{tmdbid} 查询结果：{tmdbinfo.get('name')}")
             return tmdbinfo or {}
         except Exception as e:
-            print(str(e))
+            # 异常必须写进日志：print 只到控制台，容器日志里看不到，
+            # 「TMDB 条目 404」「API Key 失效」「网络拒绝」在现场无法区分
+            log.error("【Meta】查询TMDB电视剧 %s 失败：%s" % (tmdbid, str(e)))
             return None
 
     def get_tmdb_tv_season_detail(self, tmdbid, season: int):
