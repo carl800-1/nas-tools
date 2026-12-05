@@ -15,6 +15,10 @@ from app.utils.types import SearchType, EventType, ProgressKey
 DEFAULT_EN_MIN_RESULT = 5
 # 默认最多用几个候选名称去搜（含首选名）—— 上限低是为了不把站点请求量放大
 DEFAULT_CANDIDATE_MAX = 2
+# 订阅搜索翻页深度的默认值：1 = 只抓站点搜索结果第一页（老行为）
+DEFAULT_SUBSCRIBE_SEARCH_PAGES = 1
+# 翻页深度上限：每多一页，每个站点每轮订阅搜索多一次请求，防止配置失误拖垮订阅周期
+SUBSCRIBE_SEARCH_PAGES_MAX = 5
 
 
 def get_en_second_round_threshold():
@@ -69,6 +73,30 @@ def get_search_candidate_max():
     if value < 1:
         return DEFAULT_CANDIDATE_MAX
     return value
+
+
+def get_subscribe_search_pages():
+    """
+    读取「订阅搜索翻页深度」
+
+    背景：站点搜索结果按发布时间倒序，连载动画/长剧的老集种子往往排在
+    第 2 页之后。订阅搜索只抓第一页时，这些老集永远搜不到
+    （凡人修仙传 E131 的种子在第 5 页，147 条候选全在第一页，刷新多少次都补不上）。
+
+    配置项 laboratory.subscribe_search_pages：
+        1     -> 只抓第一页（默认，与老代码行为完全一致，可作回退开关）
+        2-5   -> 逐页抓取并合并去重，翻到无新增页即提前停
+
+    :return: 页数整数
+    """
+    laboratory = Config().get_config("laboratory") or {}
+    try:
+        value = int(laboratory.get("subscribe_search_pages", DEFAULT_SUBSCRIBE_SEARCH_PAGES))
+    except (TypeError, ValueError):
+        return DEFAULT_SUBSCRIBE_SEARCH_PAGES
+    if value < 1:
+        return DEFAULT_SUBSCRIBE_SEARCH_PAGES
+    return min(value, SUBSCRIBE_SEARCH_PAGES_MAX)
 
 
 def iter_tmdb_alias_names(media_info):
@@ -388,7 +416,8 @@ class Searcher:
                          no_exists: dict,
                          sites: list = None,
                          filters: dict = None,
-                         user_name=None):
+                         user_name=None,
+                         search_pages=None):
         """
         只搜索和下载一个资源，用于精确搜索下载，由微信、Telegram或豆瓣调用
         :param media_info: 已识别的媒体信息
@@ -424,6 +453,10 @@ class Searcher:
                        "seeders": True}
         if filters:
             filter_args.update(filters)
+        # 订阅搜索翻页深度：>1 时透传给索引器逐页抓取（见 builtin.__spider_search_pages）。
+        # 只在订阅路径传入，微信/Telegram 等手动搜索保持只抓第一页不拖慢响应
+        if search_pages and int(search_pages) > 1:
+            filter_args["pages"] = int(search_pages)
         # 搜索名称候选名单
         #
         # 与 web/backend/search_torrents.py 同一处问题：老逻辑只在第一轮

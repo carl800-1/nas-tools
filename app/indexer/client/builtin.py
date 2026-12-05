@@ -344,11 +344,26 @@ class BuiltinIndexer(_IIndexClient):
                         indexer=indexer,
                         imdb_id=match_media.imdb_id if match_media else None)
                 else:
-                    error_flag, result_array, search_state, search_state_desc = self.__spider_search(
-                        spider=TorrentSpider(),
-                        keyword=search_word,
-                        indexer=indexer,
-                        mtype=match_media.type if match_media and match_media.tmdb_info else None)
+                    # 订阅搜索翻页：filter_args["pages"] > 1 时逐页抓取合并。
+                    # 站点搜索按时间倒序，老剧集种子排在后面的页，只抓第一页
+                    # 会导致老集永远搜不到。默认 1 = 老行为（只抓第一页）。
+                    try:
+                        _search_pages = int(_filter_args.get("pages") or 1)
+                    except (TypeError, ValueError):
+                        _search_pages = 1
+                    if _search_pages > 1:
+                        error_flag, result_array, search_state, search_state_desc = \
+                            self.__spider_search_pages(
+                                keyword=search_word,
+                                indexer=indexer,
+                                mtype=match_media.type if match_media and match_media.tmdb_info else None,
+                                pages=_search_pages)
+                    else:
+                        error_flag, result_array, search_state, search_state_desc = self.__spider_search(
+                            spider=TorrentSpider(),
+                            keyword=search_word,
+                            indexer=indexer,
+                            mtype=match_media.type if match_media and match_media.tmdb_info else None)
             # 非 feapder 通道（TNode / Render / TorrentLeech / MTeam / 插件索引器）
             # 不产出细分状态，这里折算兜底，保证后面取状态文案时不会落空
             if not search_state:
@@ -492,6 +507,52 @@ class BuiltinIndexer(_IIndexClient):
                                                 seconds=seconds,
                                                 result='N' if error_flag else 'Y')
         return result_array
+
+    def __spider_search_pages(self, keyword, indexer, mtype=None, pages=2):
+        """
+        按页抓取并合并：解决「站点搜索按时间倒序，老剧集种子排在第 2 页之后，
+        订阅搜索只抓第一页导致老集永远搜不到」的问题。
+
+        逐页调用 spider_search()（page 从 0 起），按 enclosure 去重合并；
+        某一页没有新增条目即视为翻到末页（NexusPHP 越界页会返回空表或重复
+        内容），提前停止，避免把站点请求量白白翻倍。
+
+        仅覆盖 NexusPHP 默认索引通道；TNode / MTeam / 插件等其它通道
+        保持只抓第一页的行为。
+
+        :param keyword: 搜索关键字
+        :param indexer: 站点索引器配置
+        :param mtype: 媒体类型
+        :param pages: 翻页深度（调用方已保证 >= 2）
+        :return: 是否发生错误, 合并后的种子列表, 抓取状态, 状态说明
+        """
+        merged = []
+        seen = set()
+        last_error_flag = True
+        last_state = None
+        last_state_desc = ""
+        for page in range(int(pages)):
+            e_flag, arr, s_state, s_desc = self.__spider_search(
+                spider=TorrentSpider(),
+                keyword=keyword,
+                indexer=indexer,
+                page=page,
+                mtype=mtype)
+            last_error_flag, last_state, last_state_desc = e_flag, s_state, s_desc
+            page_items = arr or []
+            new_count = 0
+            for item in page_items:
+                item_key = item.get("enclosure") or item.get("page_url") or item.get("title")
+                if item_key and item_key not in seen:
+                    seen.add(item_key)
+                    merged.append(item)
+                    new_count += 1
+            log.info(f"【{self.client_name}】{indexer.name} 第 {page + 1}/{pages} 页抓取 "
+                     f"{len(page_items)} 条，新增 {new_count} 条（累计 {len(merged)} 条）")
+            # 该页无新增：已翻到末页，后续页只会重复，提前停止
+            if not e_flag and new_count == 0:
+                break
+        return last_error_flag, merged, last_state, last_state_desc
 
     @staticmethod
     def __spider_search(spider, indexer, keyword=None, page=None, mtype=None, timeout=30):

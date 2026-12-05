@@ -11,7 +11,7 @@ from app.media import Media, DouBan
 from app.media.meta import MetaInfo
 from app.message import Message
 from app.plugins import EventManager
-from app.searcher import Searcher
+from app.searcher import Searcher, get_subscribe_search_pages
 from app.sites import Sites
 from app.utils import Torrent
 from app.utils.commons import singleton
@@ -929,7 +929,9 @@ class Subscribe:
                     in_from=SearchType.RSS,
                     no_exists=rss_no_exists,
                     sites=rss_info.get("search_sites"),
-                    filters=filter_dict)
+                    filters=filter_dict,
+                    # 老集种子可能排在站点搜索结果第 2 页之后，按翻页深度多抓几页
+                    search_pages=get_subscribe_search_pages())
                 # 洗版：命中更高优先级规则即完成
                 if over_edition:
                     if search_result:
