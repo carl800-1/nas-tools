@@ -3,6 +3,55 @@
 > 本文件存放各版本「怎么改的」实现细节：涉及的文件、测试、踩过的坑。
 > 用户向的发布说明见 [CHANGELOG.md](CHANGELOG.md)（只写修复 / 新增 / 怎么用）。
 
+# v7.0.3 — 订阅搜索翻页 / TMDB 缓存死号自愈
+
+## 一、起因（用户反馈）
+
+凡人修仙传订阅缺 E131/E195，每次刷新只补一集；E195 下载完成后不刮削、不入库，
+目录同步反复报「无法识别媒体信息」。
+
+## 二、根因
+
+1. **老集种子困在第一页**：订阅搜索经 `search_by_keyword` 只抓站点搜索结果第 1 页
+   （不传 page）；站点按时间倒序，实测 E131 种子在学校站第 5 页，候选 147 条全是
+   E188–E203 近期集。「一次刷新只加一个下载」是表象——第 1 页能搜到的只有 E195。
+2. **TMDB 缓存死号毒化目录同步**：`/config/tmdb.dat` 识别缓存存了已失效 ID 285479
+   （TMDB 删条目后 404；同链路还有 ConnectionReset 形态）。缓存命中分支拿死号查
+   详情必失败，失败后缓存不清、不降级重搜 → 文件卡进未识别表（积压 9 条），每轮
+   转移都重复失败。RSS 订阅路径 v7.0.1 已有「错号+标题复核」守卫，目录同步路径没有。
+
+## 三、改动
+
+- `app/searcher.py`：新增 `get_subscribe_search_pages()` 读取
+  `laboratory.subscribe_search_pages`（默认 1，非法值回落 1，上限 clamp 到 5）；
+  `search_one_media` 增加 `search_pages` 参数透传给索引器。
+- `app/subscribe.py`：`subscribe_search_tv` 传入翻页深度（仅订阅链路生效）。
+- `app/indexer/client/builtin.py`：新增 `__spider_search_pages`——逐页调用
+  `__spider_search`（`_spider.py` 搜索参数本就支持 page），按 enclosure 去重合并，
+  翻到无新增页提前停止；仅覆盖 NexusPHP 默认索引通道，插件通道与手动搜索不变。
+- `app/media/media.py`：`get_media_info` / `get_media_info_on_files` 缓存命中分支，
+  按 ID 查详情失败时清除该缓存条目并降级走完整识别链路、回写正确结果；
+  `__get_tmdb_movie_detail` / `__get_tmdb_tv_detail` 异常 `print` 改 `log.error`
+  （404 与断连在日志里可区分，原来只进控制台）。
+
+## 四、验证
+
+- 容器真环境 17/17（`subscribe_pages_cache_selfheal_verify.py`）：
+  翻页——pages=5 时 E131 出现在 461 条候选中（单页 95 条）；桩测逐页去重合并、
+  无新增提前停止、配置 clamp 全过；自愈——注入死号 285479 后识别自愈到 106449
+  并回写缓存，搜索失败桩下脏条目被精确清除（反向断言），id=0 未识别条目不触发重搜。
+- 标准检查：py_compile、装饰器结构 6/6、web import 6/6。
+- 飞牛 NAS 端到端实测：清缓存脏条目 + 重启后手动补 E131 下载成功；
+  `transfer_sync` 全量重做后 E195 正常入库刮削；媒体库 E01–E203 共 203 集缺失清零。
+
+## 五、坑
+
+- Python 3 取 `Class.__private` 得到裸函数，赋回去丢 `staticmethod` 语义——
+  桩要用子类覆盖双下划线属性，不能改基类属性。
+- 容器版 `config.Config` 是单例工厂函数（返回实例），打桩要在 `type(Config())` 上改。
+- 站点搜索第一页内容随热门/新种漂移，「某集不在第 1 页」不是稳定不变量，
+  验证只能硬断言「翻页后含该集」与「候选数只增不减」。
+
 # v7.0.2 — 搜索层：字幕组篇章号覆盖 / 英文标题识别失败 / 非缺集候选挤占
 
 ## 一、起因（用户反馈）

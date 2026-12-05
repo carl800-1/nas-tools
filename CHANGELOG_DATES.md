@@ -9,6 +9,7 @@
 
 | 版本 | 发布日期 |
 |---|---|
+| [v7.0.3](https://github.com/carl800-1/nas-tools/releases/tag/v7.0.3) | 2026-12-05 |
 | [v7.0.2](https://github.com/carl800-1/nas-tools/releases/tag/v7.0.2) | 2026-12-05 |
 | [v7.0.1](https://github.com/carl800-1/nas-tools/releases/tag/v7.0.1) | 2026-12-05 |
 | [v7.0.0](https://github.com/carl800-1/nas-tools/releases/tag/v7.0.0) | 2026-10-09 |
