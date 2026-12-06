@@ -3,6 +3,53 @@
 > 本文件存放各版本「怎么改的」实现细节：涉及的文件、测试、踩过的坑。
 > 用户向的发布说明见 [CHANGELOG.md](CHANGELOG.md)（只写修复 / 新增 / 怎么用）。
 
+# v7.0.4 — 目录同步历史兜底 / 清理入口彻底重置
+
+## 一、起因（用户反馈）
+
+手动从媒体库删除的电影条目，会被定时同步（SyncTimer 每 2 小时全量 transfer_sync）
+重新转移、重新刮削回来；要求「已刮削的不再刮、删掉的持久不回来」，仅当整理历史或
+同步记录被清除、或用户明确要求重新刮削时才允许重新处理。
+
+## 二、根因
+
+MON 目录同步（监控事件 + 定时全量）的去重唯一依据是 TRANSFER_BLACKLIST
+（源文件路径）。TRANSFER_HISTORY 里留着「该源文件转移过」的记录，但 MON 链路
+完全不看它。黑名单被「清理转移缓存」清掉后，删除状态彻底丢失；此时源文件仍在
+下载目录、目的文件已被用户删除 → 重新走完整转移 + 刮削链路。
+
+## 三、改动
+
+- `app/helper/db_helper.py`
+  - 新增 `is_transfer_in_history_by_path(file_path)`：按源文件路径
+    （SOURCE_PATH=目录 + SOURCE_FILENAME=文件名，与写入端同一 normpath 口径）查转移历史。
+  - `truncate_transfer_history_list`（清空整理历史）语义升级为彻底重置：
+    TRANSFER_HISTORY + TRANSFER_BLACKLIST + SYNC_HISTORY 三表全清（v6.0.4 的
+    「清历史不清黑名单」铁律由此推翻——历史兜底恰好接管了当时的防误拷保护）。
+  - `truncate_transfer_blacklist`（/tbl 清理转移缓存）同步升级为三表全清。
+- `app/filetransfer.py` transfer_media 的 MON 分支：黑名单闸之外新增历史兜底闸，
+  命中即跳过（debug 级日志）；全拦时提示语补充「或清空整理历史」。
+- `web/templates/service.html` / `web/templates/rename/history.html`：两处确认文案
+  说明「另一张表将被一并清空、删除过的条目会被重新整理」。
+
+## 四、语义对照
+
+| 场景 | v7.0.3 | v7.0.4 |
+|---|---|---|
+| 黑名单在，删媒体库条目 | 不重拷 | 不重拷 |
+| 黑名单被清（/tbl），删媒体库条目 | **重新转移+刮削（洞）** | 历史兜底，仍不重拷 |
+| /tbl 或清空整理历史（任一） | 只清单表，MON 双闸下放不干净 | 三表全清，放行重处理 |
+| 「重新识别」/手动转移（MAN） | 不受黑名单限制 | 不受双闸限制 |
+| 洗版（新文件更优 + 开覆盖） | 走覆盖分支 | 不变 |
+
+## 五、验证
+
+- `.workbuddy/tests/sync_history_gate_verify.py`（隔离 venv，真实 DbHelper + 临时 sqlite，
+  生产 SQL 无模拟）：25 项全过——库层命中/归一化/未命中、两个 truncate 三表全清、
+  旧行为反针（旧断言盲区 + 新断言检出力）、AST 接线正针、破坏注入反针（删掉历史闸后
+  断言精确失败、黑名单闸不受影响）。
+- `decorator_structure_check.py` 6/6、`web_main_import_verify.py` 6/6。
+
 # v7.0.3 — 订阅搜索翻页 / TMDB 缓存死号自愈
 
 ## 一、起因（用户反馈）
