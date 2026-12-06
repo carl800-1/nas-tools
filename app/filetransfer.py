@@ -645,9 +645,23 @@ class FileTransfer:
 
         # 目录同步模式下，过滤掉文件列表中已处理过的
         if in_from == SyncType.MON:
-            file_list = list(filter(self.dbhelper.is_transfer_notin_blacklist, file_list))
+            _kept_files = []
+            for _file in file_list:
+                # 第一道闸：转移黑名单（源文件路径，成功转移即登记）
+                if self.dbhelper.is_transfer_in_blacklist(_file):
+                    continue
+                # 第二道闸：转移历史兜底 —— 黑名单被清（清理转移缓存/误操作）后，
+                # 只要整理历史还在，就不允许把已删除或已整理过的条目重新整理
+                # 回来（否则手动删掉的媒体库条目会在下一轮定时同步中被重新刮回）。
+                # 需要重新处理：清理转移缓存或清空整理历史（v7.0.4 起任一入口都会
+                # 重置两表），或对单条使用「重新识别」（不走 MON，不受此限制）。
+                if self.dbhelper.is_transfer_in_history_by_path(_file):
+                    log.debug("【Rmt】%s 已有转移历史，目录同步跳过" % _file)
+                    continue
+                _kept_files.append(_file)
+            file_list = _kept_files
             if not file_list:
-                log.info("【Rmt】所有文件均已成功转移过，没有需要处理的文件！如需重新处理，请清理缓存（服务->清理转移缓存）")
+                log.info("【Rmt】所有文件均已成功转移过，没有需要处理的文件！如需重新处理，请清理缓存（服务->清理转移缓存）或清空整理历史")
                 return __finish_transfer(True, "没有新文件需要处理")
 
         # API搜索出媒体信息，传入一个文件列表，得出每一个文件的名称，这里是当前目录下所有的文件了

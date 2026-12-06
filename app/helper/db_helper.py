@@ -239,12 +239,18 @@ class DbHelper:
         """
         清空所有转移历史记录
 
-        只清用户可见的转移历史（TRANSFER_HISTORY）。「已整理过」的去重标记
-        （TRANSFER_BLACKLIST）不在清理范围内：清空看板上的记录，不等于要让媒体库里
-        的文件被重新整理一遍，否则下一次目录同步会把整个媒体库再拷一次。
-        需要显式重置去重状态请用「清理转移缓存」（truncate_transfer_blacklist）。
+        v7.0.4 起语义升级为「彻底重置」：除转移历史（TRANSFER_HISTORY）外，
+        同时清空「已整理过」的去重标记（TRANSFER_BLACKLIST）与目录同步历史
+        （SYNC_HISTORY）。原因：MON 目录同步的去重判断 = 黑名单 ∪ 转移历史，
+        只清历史不清黑名单的话，本操作无法放行重新整理，与「任一清除入口
+        都应允许重新处理」的语义不符；反过来两表一起清后，删除过的条目
+        才能真正按用户意图重新整理。误清的兜底是各清除入口均为显式操作，
+        且 MON 同步在未清空前有历史兜底，不会拷回已删除的条目。
         """
-        return self._db.query(TRANSFERHISTORY).delete()
+        self._db.query(TRANSFERHISTORY).delete()
+        self._db.query(TRANSFERBLACKLIST).delete()
+        self._db.query(SYNCHISTORY).delete()
+        return True
 
     def get_transfer_unknown_paths(self):
         """
@@ -420,6 +426,25 @@ class DbHelper:
         """
         return not self.is_transfer_in_blacklist(path)
 
+    def is_transfer_in_history_by_path(self, file_path):
+        """
+        按源文件路径查询是否已存在转移历史（TRANSFER_HISTORY）
+
+        TRANSFER_HISTORY 写入时按 SOURCE_PATH（目录）+ SOURCE_FILENAME（文件名）
+        两列存储且做过 os.path.normpath，这里用同样的归一化拆分查询。
+        用途：MON 目录同步的兜底去重 —— 黑名单被清后（清理转移缓存/误操作），
+        只要整理历史还在，就不允许把已删除或已整理过的条目重新整理回来；
+        需要重新处理请清理转移缓存或清空整理历史（任一都会重置两表）。
+        """
+        if not file_path:
+            return False
+        _path = os.path.normpath(file_path)
+        ret = self._db.query(TRANSFERHISTORY).filter(
+            TRANSFERHISTORY.SOURCE_PATH == os.path.dirname(_path),
+            TRANSFERHISTORY.SOURCE_FILENAME == os.path.basename(_path)
+        ).count()
+        return ret > 0
+
     @DbPersist(_db)
     def insert_transfer_blacklist(self, path):
         """
@@ -451,9 +476,15 @@ class DbHelper:
     def truncate_transfer_blacklist(self):
         """
         清空黑名单记录
+
+        v7.0.4 起语义升级为「彻底重置」：除黑名单（TRANSFER_BLACKLIST）与
+        目录同步历史（SYNC_HISTORY）外，同时清空转移历史（TRANSFER_HISTORY）。
+        MON 目录同步的去重判断 = 黑名单 ∪ 转移历史，只清黑名单无法放行重新
+        整理，与「任一清除入口都应允许重新处理」的语义不符。
         """
         self._db.query(TRANSFERBLACKLIST).delete()
         self._db.query(SYNCHISTORY).delete()
+        self._db.query(TRANSFERHISTORY).delete()
 
     @DbPersist(_db)
     def truncate_rss_episodes(self):
